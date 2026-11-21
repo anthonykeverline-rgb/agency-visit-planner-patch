@@ -245,6 +245,18 @@
   .calendar-cell-muted{color:var(--muted);background:var(--paper);}
   .calendar-cell-today{border-color:var(--ink);border-width:2px;}
   .calendar-cell-selected{background:var(--route-soft);border-color:var(--route);border-width:2px;}
+  .calendar-cell.calendar-cell-marked{background:repeating-linear-gradient(135deg,#E4E7EF 0,#E4E7EF 7px,#EEF0F6 7px,#EEF0F6 14px);}
+  .calendar-cell-marked .calendar-daynum{color:var(--muted);}
+  .calendar-marker-label{
+    font-family:'IBM Plex Mono',monospace;font-size:10px;font-weight:600;color:var(--ink-soft);
+    line-height:1.25;text-transform:uppercase;letter-spacing:.02em;overflow-wrap:anywhere;max-width:100%;
+  }
+  .calendar-marker-label .cm-short{display:none;}
+  .day-marker-banner{
+    display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;margin-bottom:10px;
+    border:1.5px solid var(--line-strong);border-radius:8px;
+    background:repeating-linear-gradient(135deg,#E4E7EF 0,#E4E7EF 7px,#EEF0F6 7px,#EEF0F6 14px);
+  }
   .calendar-cell-dragover{background:var(--confirmed-soft)!important;border-color:var(--confirmed)!important;border-width:2px;}
   .move-date-input{max-width:128px;font-size:11.5px;padding:4px 5px;flex-shrink:0;}
   .calendar-daynum{font-family:'Space Grotesk',sans-serif;font-weight:600;font-size:14px;}
@@ -471,6 +483,10 @@
     .calendar-month-label{font-size:15px;}
     .calendar-agency-preview{display:none;}
     .calendar-mobile-count{display:inline-block;}
+    .calendar-marker-label{font-size:8.5px;letter-spacing:0;}
+    .calendar-cell-marked{padding-left:3px;padding-right:3px;}
+    .calendar-marker-label .cm-full{display:none;}
+    .calendar-marker-label .cm-short{display:inline;}
   }
 </style>
 </head>
@@ -488,6 +504,7 @@ const state = {
   visits: [],
   reps: [],
   segments: [],
+  dayMarkers: [], // placemarkers for days with no route: {id, ownerId, type, startDate, endDate, note}
   agencyViewMode: 'list', // 'list' | 'segments'
   reconcileReport: null,
   segmentBuilding: false,
@@ -579,7 +596,7 @@ async function remoteGet(key){
   const data = await res.json();
   return data.value != null ? JSON.parse(data.value) : null;
 }
-const SYNCED_KEYS = ['agencies','routes','visits','settings','reps','segments'];
+const SYNCED_KEYS = ['agencies','routes','visits','settings','reps','segments','dayMarkers'];
 
 // Fetches every synced key in a single request instead of five separate ones —
 // each Apps Script round-trip has real latency, and five of them (even run
@@ -627,6 +644,7 @@ async function loadState(){
     state.settings = localGet('settings') || { staleDays: 30 };
     state.reps = localGet('reps') || [];
     state.segments = localGet('segments') || [];
+    state.dayMarkers = localGet('dayMarkers') || [];
   };
   const restoreRep = () => {
     const remembered = getRememberedRepId();
@@ -655,6 +673,7 @@ async function loadState(){
       state.settings = all.settings || { staleDays: 30 };
       state.reps = all.reps || [];
       state.segments = all.segments || [];
+      state.dayMarkers = all.dayMarkers || [];
       SYNCED_KEYS.forEach(k => localSet(k, state[k]));
       state.syncStatus = 'connected';
       state.lastSyncedAt = new Date();
@@ -710,6 +729,7 @@ const saveRoutes = () => persist('routes', state.routes);
 const saveVisits = () => persist('visits', state.visits);
 const saveReps = () => persist('reps', state.reps);
 const saveSegments = () => persist('segments', state.segments);
+const saveDayMarkers = () => persist('dayMarkers', state.dayMarkers);
 const saveSettings = () => persist('settings', state.settings);
 
 async function syncNow(){
@@ -2023,6 +2043,41 @@ function renderAgenciesListView(){
 }
 
 // ---- Routes tab ----
+// Placemarkers: days the rep has no route (vacation, training, etc.). They
+// shade the day on the Routes calendar so it's clear nothing is planned.
+const DAY_MARKER_TYPES = [
+  { id:'vacation',       label:'Vacation',                      short:'VAC'   },
+  { id:'absence',        label:'Absence',                       short:'ABS'   },
+  { id:'staff-travel',   label:'Staff Travel',                  short:'TRVL'  },
+  { id:'extended-leave', label:'Extended Leave',                short:'LEAVE' },
+  { id:'training',       label:'Training/Education',            short:'TRAIN' },
+  { id:'admin-meeting',  label:'Administration/Sales Meeting',  short:'MTG'   },
+  { id:'sales-event',    label:'Sales Event',                   short:'EVENT' }
+];
+function dayMarkerType(id){ return DAY_MARKER_TYPES.find(t => t.id === id) || { id, label:id, short:'OFF' }; }
+function myDayMarkers(){ return state.dayMarkers.filter(m => m.ownerId === state.currentRepId); }
+function markersCovering(dateStr){ return myDayMarkers().filter(m => m.startDate <= dateStr && dateStr <= m.endDate); }
+function formatMarkerRange(m){
+  const f = d => new Date(d+'T00:00:00').toLocaleDateString(undefined, { month:'short', day:'numeric' });
+  return m.startDate === m.endDate ? f(m.startDate) : f(m.startDate)+' \u2013 '+f(m.endDate);
+}
+function openDayMarkerModal(dateStr){
+  const root = document.getElementById('modal-root');
+  root.innerHTML = '<div class="modal-backdrop"><div class="modal">'+
+    '<h3>Mark a day with no route</h3>'+
+    '<div class="addr" style="margin-bottom:12px;">Shades the day on the calendar so it\u2019s clear there\u2019s no route planned. Fill in \u201cThrough\u201d to cover several days at once.</div>'+
+    '<div class="field"><label>Type</label><select id="dm-type" style="width:100%;">'+
+      DAY_MARKER_TYPES.map(t => '<option value="'+t.id+'">'+escapeHtml(t.label)+'</option>').join('')+
+    '</select></div>'+
+    '<div class="row" style="gap:10px;flex-wrap:nowrap;">'+
+      '<div class="field" style="flex:1;min-width:0;"><label>From</label><input type="date" id="dm-start" value="'+dateStr+'" style="width:100%;"></div>'+
+      '<div class="field" style="flex:1;min-width:0;"><label>Through (optional)</label><input type="date" id="dm-end" style="width:100%;"></div>'+
+    '</div>'+
+    '<div class="field"><label>Note (optional)</label><input type="text" id="dm-note" placeholder="e.g. Austin regional training" style="width:100%;"></div>'+
+    '<div class="modal-actions"><button data-action="close-modal">Cancel</button><button class="primary" data-action="save-day-marker">Place marker</button></div>'+
+  '</div></div>';
+}
+
 function renderRoutesTab(){
   const myRoutes = state.routes.filter(r => r.ownerId === state.currentRepId);
   const year = state.calendarYear, month = state.calendarMonth;
@@ -2034,8 +2089,9 @@ function renderRoutesTab(){
   myRoutes.forEach(r => { if(r.date) (routesByDate[r.date] = routesByDate[r.date]||[]).push(r); });
 
   const weeks = buildCalendarGrid(year, month);
+  const allMarkers = myDayMarkers();
   let html = '<div class="row-between" style="margin-bottom:14px;">'+
-    '<div class="addr">Click a date to see the routes assigned to it.</div>'+
+    '<div class="addr">Click a date to see the routes assigned to it. Use <b>Mark day</b> for vacation, training, and other days with no route.</div>'+
   '</div>';
 
   html += '<div class="routes-layout">';
@@ -2065,12 +2121,17 @@ function renderRoutesTab(){
       });
       const shown = stopsPreview.slice(0,5);
       const extra = stopsPreview.length - shown.length;
+      const covering = allMarkers.filter(m => m.startDate <= dStr && dStr <= m.endDate);
+      const marker = covering.length ? covering[covering.length-1] : null;
+      const mType = marker ? dayMarkerType(marker.type) : null;
       html += '<div class="calendar-cell'+
+          (marker?' calendar-cell-marked':'')+
           (inMonth?'':' calendar-cell-muted')+
           (dStr===selectedStr?' calendar-cell-selected':'')+
           (dStr===todayStr?' calendar-cell-today':'')+
         '" data-action="select-calendar-date" data-date="'+dStr+'">'+
         '<span class="calendar-daynum">'+date.getDate()+'</span>'+
+        (marker ? '<span class="calendar-marker-label" title="'+escapeHtml(mType.label+(marker.note?': '+marker.note:''))+'"><span class="cm-full">'+escapeHtml(mType.label).replace(/\//g,'/<wbr>')+'</span><span class="cm-short">'+mType.short+'</span></span>' : '')+
         (stopsPreview.length ? '<span class="calendar-mobile-count">'+stopsPreview.length+'</span>' : '')+
         (stopsPreview.length ? '<div class="calendar-agency-preview">'+
           shown.map(s=>'<div class="calendar-agency-line'+(s.completed?' calendar-agency-done':'')+'">'+escapeHtml(s.name)+'</div>').join('')+
@@ -2086,15 +2147,26 @@ function renderRoutesTab(){
   const selectedLabel = selectedDate.toLocaleDateString(undefined, { weekday:'long', month:'long', day:'numeric', year:'numeric' });
   const selectedRoutes = (routesByDate[selectedStr] || []);
 
+  const selectedMarkers = markersCovering(selectedStr);
   html += '<div class="routes-detail-col">';
   html += '<div class="row-between" style="margin-bottom:10px;">'+
     '<div class="section-label" style="margin:0;">'+selectedLabel+'</div>'+
-    '<button class="primary sm" data-action="new-route-for-date" data-date="'+selectedStr+'">New route</button>'+
+    '<div class="row" style="gap:6px;">'+
+      '<button class="ghost sm" data-action="open-day-marker-modal" data-date="'+selectedStr+'">Mark day</button>'+
+      '<button class="primary sm" data-action="new-route-for-date" data-date="'+selectedStr+'">New route</button>'+
+    '</div>'+
   '</div>';
+  selectedMarkers.forEach(m => {
+    const t = dayMarkerType(m.type);
+    html += '<div class="day-marker-banner"><div><b>'+escapeHtml(t.label)+'</b> <span class="addr">'+formatMarkerRange(m)+(m.note ? ' \u00b7 '+escapeHtml(m.note) : '')+'</span>'+
+      '<div class="addr">Marked as no route for this day.</div></div>'+
+      '<button class="ghost sm" data-action="remove-day-marker" data-id="'+m.id+'">Remove</button></div>';
+  });
 
   if(selectedRoutes.length === 0){
-    html += '<div class="empty">No routes assigned to this date yet.</div>';
+    if(!selectedMarkers.length) html += '<div class="empty">No routes assigned to this date yet.</div>';
   } else {
+    if(selectedMarkers.length) html += '<div class="addr" style="color:var(--pending);margin-bottom:8px;">Heads up: this day is marked as having no route, but routes are planned on it.</div>';
     selectedRoutes.forEach(r => { html += renderRouteCard(r); });
   }
   html += '</div>'; // close routes-detail-col
@@ -2112,7 +2184,7 @@ function renderRoutesTab(){
   }
 
   if(myRoutes.length === 0){
-    html = '<div class="empty"><div class="empty-title">No routes yet</div>Pick a date on the calendar above, or use "Build a route" on the Map tab.</div>' + html;
+    html = '<div class="empty"><div class="empty-title">No routes yet</div>Pick a date on the calendar below, or use "Build a route" on the Map tab.</div>' + html;
   }
 
   return html;
@@ -3608,6 +3680,33 @@ function onGlobalClick(e){
     saveRoutes();
     state.editingRouteId = r.id;
     render();
+    const cov = markersCovering(dateStr);
+    if(cov.length) showToast('Heads up: this day is marked as '+dayMarkerType(cov[cov.length-1].type).label);
+  }
+  else if(action === 'open-day-marker-modal'){ openDayMarkerModal(btn.dataset.date); }
+  else if(action === 'save-day-marker'){
+    const type = document.getElementById('dm-type').value;
+    const start = document.getElementById('dm-start').value;
+    const end = document.getElementById('dm-end').value || start;
+    const note = document.getElementById('dm-note').value.trim();
+    if(!start){ showToast('Pick a start date'); return; }
+    if(end < start){ showToast('The end date can\u2019t be before the start date'); return; }
+    const days = Math.round((new Date(end+'T00:00:00') - new Date(start+'T00:00:00')) / 86400000) + 1;
+    if(days > 366){ showToast('That range is longer than a year — split it up'); return; }
+    state.dayMarkers.push({ id:uid(), ownerId:state.currentRepId, type, startDate:start, endDate:end, note });
+    saveDayMarkers();
+    const conflicts = state.routes.filter(r => r.ownerId === state.currentRepId && r.date && r.date >= start && r.date <= end).length;
+    const sd = new Date(start+'T00:00:00');
+    state.calendarSelectedDate = start; state.calendarYear = sd.getFullYear(); state.calendarMonth = sd.getMonth();
+    document.getElementById('modal-root').innerHTML = '';
+    render();
+    showToast(conflicts ? 'Marked — note: '+conflicts+' route'+(conflicts===1?' is':'s are')+' already planned on those days' : 'Marked as '+dayMarkerType(type).label);
+  }
+  else if(action === 'remove-day-marker'){
+    state.dayMarkers = state.dayMarkers.filter(m => m.id !== id);
+    saveDayMarkers();
+    render();
+    showToast('Placemarker removed');
   }
   else if(action === 'select-calendar-date'){ state.calendarSelectedDate = btn.dataset.date; render(); }
   else if(action === 'calendar-prev-month'){
